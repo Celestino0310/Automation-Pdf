@@ -34,13 +34,18 @@ PALAVRAS_IGNORAR = [
     'total da nota', 'valores tributáveis',
 ]
 
-ZOOM = 6  # a coluna de valores é pequena; resolução maior melhora o OCR
+ZOOM = 9  #6 original a coluna de valores é pequena; resolução maior melhora o OCR
 FATOR_TETO_SUSPEITO = 1.5  # diferença > 1.5x o maior pedágio individual do PRÓPRIO pdf = tratada como suspeita
 LIMIAR_MESMA_LINHA_PX = 10  # distância vertical (em pixels, na resolução do ZOOM) pra considerar 2 palavras na mesma linha
 SATURACAO_MINIMA_CORTE = 60  # 0-255; pixel com saturação de cor acima disso é removido do OCR (é carimbo/selo, não texto)
 BRILHO_MAXIMO_TEXTO = 200  # pixels claros são fundo; pixels escuros pertencem ao texto
 INICIO_COLUNA_VALORES = 0.82
-TOPO_TABELA = 0.15
+
+# --- Parâmetros da etapa de limpeza dos dados extraídos pelo OCR (ver limpar_registros) ---
+CONFIANCA_MINIMA_OCR = 40  # 0-100; abaixo disso o Tesseract está pouco confiante na leitura, descarta
+VALOR_MAXIMO_PLAUSIVEL = 500.0  # pedágio individual não costuma passar disso; valor maior é sinal de erro de OCR
+DISTANCIA_MINIMA_DUPLICATA_PX = 15  # duas leituras na mesma página, mais perto que isso e com o mesmo valor,
+                                     # são a MESMA linha lida duas vezes pelo OCR, não duas linhas de verdade
 
 # Cores usadas nas anotações escritas no PDF de saída (formato RGB de 0 a 1, padrão do PyMuPDF)
 CORES = {
@@ -225,18 +230,19 @@ def classificar_papel_por_cor(img_original, bbox_px):
 
 
 def extrair_linhas_relevantes(doc):
-    """Lê a coluna de valores da tabela, onde cada par preto/verde é comparado.
+    """Lê a coluna de valores da tabela em TODAS as páginas do documento, sem
+    nenhum corte de altura por página - antes cortava os primeiros 15% de
+    cada página assumindo que ali sempre era cabeçalho, o que também apagava
+    o início de um registro que continuasse do fim de uma página pra o topo
+    da seguinte. Cada leitura guarda também a confiança do OCR, usada depois
+    na etapa de limpeza (ver limpar_registros)."""
 
-    O OCR de página inteira mistura as colunas desse modelo de fatura e perde
-    os valores. Recortar somente a coluna Valores torna a leitura estável.
-    """
     linhas_relevantes = []
 
     for page_num, page in enumerate(doc):
         img_original, _ = renderizar_pagina(page)
         x0 = int(img_original.width * INICIO_COLUNA_VALORES)
-        y0 = int(img_original.height * TOPO_TABELA)
-        coluna_valores = img_original.crop((x0, y0, img_original.width, img_original.height))
+        coluna_valores = img_original.crop((x0, 0, img_original.width, img_original.height))
         dados = pytesseract.image_to_data(
             coluna_valores,
             lang="por",
@@ -252,28 +258,85 @@ def extrair_linhas_relevantes(doc):
 
             bbox_valor_px = (
                 dados['left'][i] + x0,
-                dados['top'][i] + y0,
+                dados['top'][i],
                 dados['left'][i] + x0 + dados['width'][i],
-                dados['top'][i] + y0 + dados['height'][i],
+                dados['top'][i] + dados['height'][i],
             )
-            papel = classificar_papel_por_cor(img_original, bbox_valor_px)
-            if papel == 'incerta':
-                continue
+
+            try:
+                confianca = float(dados['conf'][i])
+            except (ValueError, TypeError):
+                confianca = -1.0  # o Tesseract usa -1 pra indicar "sem confiança calculada"
 
             linhas_relevantes.append({
                 'page': page_num,
                 'valor': parse_valor(f"R$ {m_valor.group()}"),
-                'papel': papel,
+                'papel': classificar_papel_por_cor(img_original, bbox_valor_px),
                 'bbox_px': bbox_valor_px,
+                'confianca': confianca,
                 'texto_debug': texto,
             })
 
     if DEBUG:
         for l in linhas_relevantes:
-            print(f"pág {l['page']+1} | {l['papel']:9s} | R$ {l['valor']:.2f} | {l['texto_debug']}")
-        print(f"\nTotal de linhas relevantes: {len(linhas_relevantes)}")
+            print(f"pág {l['page']+1} | {l['papel']:9s} | conf {l['confianca']:.0f} | R$ {l['valor']:.2f} | {l['texto_debug']}")
+        print(f"\nTotal de registros brutos: {len(linhas_relevantes)}")
 
     return linhas_relevantes
+
+
+def limpar_registros(registros):
+    """Etapa de limpeza dos dados brutos do OCR, antes de qualquer comparação
+    (Problema 3): remove leituras de baixa confiança, valores fora de uma
+    faixa plausível pra um pedágio individual, e leituras praticamente
+    sobrepostas (o OCR às vezes lê o mesmo número duas vezes, gerando um
+    PRETO ou VERDE "fantasma" que não existe de verdade no documento)."""
+
+    validos = [
+        r for r in registros
+        if r['confianca'] >= CONFIANCA_MINIMA_OCR and 0 < r['valor'] <= VALOR_MAXIMO_PLAUSIVEL
+    ]
+
+    # entre leituras muito próximas (mesma página, quase na mesma posição vertical,
+    # com o mesmo valor), mantém só a de maior confiança e descarta o resto
+    validos.sort(key=lambda r: -r['confianca'])
+    sem_duplicatas = []
+    for r in validos:
+        eh_duplicata = any(
+            r['page'] == f['page']
+            and abs(r['bbox_px'][1] - f['bbox_px'][1]) < DISTANCIA_MINIMA_DUPLICATA_PX
+            and abs(r['valor'] - f['valor']) < 0.01
+            for f in sem_duplicatas
+        )
+        if not eh_duplicata:
+            sem_duplicatas.append(r)
+
+    # devolve na ordem real do documento: página e depois posição vertical na página
+    sem_duplicatas.sort(key=lambda r: (r['page'], r['bbox_px'][1]))
+
+    if DEBUG:
+        print(f"Total após limpeza: {len(sem_duplicatas)} (de {len(registros)} brutos)")
+
+    return sem_duplicatas
+
+
+def recortar_inicio_tabela(registros):
+    """Detecta o início da tabela de pares PRETO/VERDE (Problema 1) olhando
+    pra ESTRUTURA dos dados, não pra um texto de banner nem pra um número
+    fixo de páginas a pular (isso quebraria em qualquer fatura com um layout
+    de capa diferente). As páginas de resumo/capa da fatura só têm números
+    em preto; o VERDE só existe dentro da tabela de pedágio. Então o primeiro
+    registro verde do documento é o sinal mais confiável de que a tabela
+    começou - e o registro logo antes dele já é o PRETO desse primeiro par."""
+
+    indice_primeiro_verde = next(
+        (i for i, r in enumerate(registros) if r['papel'] == 'empresa'), None
+    )
+    if indice_primeiro_verde is None:
+        return []  # documento inteiro sem nenhum valor verde: não achou a tabela
+
+    indice_inicio = max(0, indice_primeiro_verde - 1)
+    return registros[indice_inicio:]
 
 
 def calcular_teto_suspeito(linhas_relevantes):
@@ -296,9 +359,14 @@ def nova_anotacao(pontos, texto, cor):
 
 
 def registrar_orfa(linha, cor, anotacoes):
+    # registro sem par: aplica a mesma fórmula PRETO - VERDE, só que com o lado que falta
+    # sendo 0. PRETO órfão (cor='azul') = PRETO - 0, positivo. VERDE órfão (cor='vermelho')
+    # = 0 - VERDE, negativo - antes essa função sempre escrevia o valor cru com sinal '+',
+    # o que ficava errado pro caso do VERDE órfão (deveria sair negativo, em vermelho)
+    diff = linha['valor'] if cor == 'azul' else -linha['valor']
     anotacoes.append(nova_anotacao(
         pontos=[(linha['page'], linha['bbox_px'])],
-        texto=formatar_valor(linha['valor']),
+        texto=formatar_valor(diff),
         cor=cor,
     ))
 
@@ -376,7 +444,7 @@ def escrever_pdf(doc, anotacoes, zoom=ZOOM):
         largura_pagina = page.rect.width
         bbox_pdf = tuple(v / zoom for v in bbox_px)
 
-        fontsize = 6.5
+        fontsize = 7.5
         cor = CORES[a['cor']]
         largura_texto = fitz.get_text_length(a['texto'], fontname='helv', fontsize=fontsize)
 
@@ -403,10 +471,11 @@ def escrever_pdf(doc, anotacoes, zoom=ZOOM):
 def processar_pdf(entrada):
     """Função de entrada do backend, chamada pela interface gráfica.
 
-    Recebe o caminho do PDF de entrada, roda o pipeline inteiro (OCR ->
-    extração das linhas -> pareamento motorista/empresa -> anotações no
-    PDF) e salva o resultado num novo arquivo (mesmo nome + "_conferida.pdf",
-    na mesma pasta do original).
+    Pipeline: extrai TODOS os registros do documento inteiro -> limpa os
+    dados (remove ruído de OCR) -> recorta a partir do início real da tabela
+    -> pareia PRETO com VERDE -> desenha as anotações no PDF. Salva o
+    resultado num novo arquivo (mesmo nome + "_conferida.pdf", na mesma
+    pasta do original).
 
     Devolve (caminho_saida, anotacoes) pra quem chamou montar o resumo
     mostrado ao usuário.
@@ -415,7 +484,10 @@ def processar_pdf(entrada):
     saida = entrada.with_name(entrada.stem + '_conferida.pdf')
 
     doc = fitz.open(entrada)
-    linhas_relevantes = extrair_linhas_relevantes(doc)
+    registros_brutos = extrair_linhas_relevantes(doc)
+    registros_limpos = limpar_registros(registros_brutos)
+    linhas_relevantes = recortar_inicio_tabela(registros_limpos)
+
     teto_suspeito = calcular_teto_suspeito(linhas_relevantes)
     anotacoes = parear_motorista_empresa(linhas_relevantes, teto_suspeito)
     escrever_pdf(doc, anotacoes)
